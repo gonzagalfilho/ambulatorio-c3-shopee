@@ -69,6 +69,15 @@
     ::-webkit-scrollbar-track { background: #f1f5f9; }
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    /* Impressão (Ctrl+P): só o conteúdo da aba aberta, sem menus/botões, com a tabela inteira na folha */
+    @media print {
+      header, #autosave-bar, #toast-container, #notif-panel, button, input, select, label { display: none !important; }
+      body { background: #fff !important; }
+      .overflow-x-auto, .overflow-y-auto { overflow: visible !important; max-height: none !important; }
+      table { width: 100% !important; font-size: 9px !important; }
+      th, td { white-space: normal !important; padding: 3px 4px !important; }
+      .shadow-sm, .shadow-lg, .shadow { box-shadow: none !important; }
+    }
   </style>
 </head>
 <body class="bg-slate-100 text-slate-800 min-h-screen flex flex-col font-sans antialiased">
@@ -369,7 +378,7 @@
 
         <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
-            <p class="text-xs font-semibold uppercase tracking-wider text-slate-500">Ocorrências de Trabalho</p>
+            <p class="text-xs font-semibold uppercase tracking-wider text-slate-500">Ocorrências no Mês</p>
             <p id="kpi-trabalho" class="text-3xl font-extrabold text-rose-600 mt-1">0</p>
           </div>
           <div class="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center">
@@ -443,13 +452,13 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Buscar Colaborador, Setor ou ID</label>
-            <input type="text" id="filter-search" oninput="renderAll()" placeholder="Nome, setor ou #AMB-..."
+            <input type="text" id="filter-search" oninput="agendaBusca('historico')" placeholder="Nome, setor ou #AMB-..."
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-navy-800" />
           </div>
 
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Filtrar por Setor</label>
-            <select id="filter-sector" onchange="renderAll()"
+            <select id="filter-sector" onchange="renderHistoryView()"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-navy-800">
               <option value="">Todos os setores</option>
             </select>
@@ -457,7 +466,7 @@
 
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Status</label>
-            <select id="filter-status" onchange="renderAll()"
+            <select id="filter-status" onchange="renderHistoryView()"
               class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-navy-800">
               <option value="">Todos os status</option>
               <option value="Aguardando chegada">Aguardando chegada</option>
@@ -468,7 +477,7 @@
 
           <div class="flex items-end">
             <label class="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50/60 hover:bg-rose-50 cursor-pointer select-none">
-              <input type="checkbox" id="filter-work-only" onchange="renderAll()" class="w-4 h-4 text-rose-600 rounded border-slate-300 focus:ring-rose-500" />
+              <input type="checkbox" id="filter-work-only" onchange="renderHistoryView()" class="w-4 h-4 text-rose-600 rounded border-slate-300 focus:ring-rose-500" />
               <span class="text-xs font-bold text-rose-800">Apenas Tipo: Ocorrência</span>
             </label>
           </div>
@@ -554,7 +563,7 @@
       <!-- ADM Sub-painel 1: Editar Registros -->
       <div id="adm-panel-registros" class="space-y-4">
         <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
-          <input type="text" id="adm-search" aria-label="Buscar registro por ID, colaborador ou setor" oninput="renderAdmPanel()" placeholder="Buscar registro por ID, colaborador ou setor para editar..."
+          <input type="text" id="adm-search" aria-label="Buscar registro por ID, colaborador ou setor" oninput="agendaBusca('adm')" placeholder="Buscar registro por ID, colaborador ou setor para editar..."
             class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500" />
         </div>
 
@@ -1267,6 +1276,7 @@
         hora_aviso: r.horaAviso || '',
         hora_chegada: r.horaChegada || '',
         hora_liberacao: r.horaLiberacao || '',
+        data_liberacao: r.dataLiberacao || '',
         permanencia: r.permanencia || '',
         desfecho: r.desfecho || '',
         tipo_atendimento: r.tipoAtendimento || '',
@@ -1288,6 +1298,7 @@
         horaAviso: w.hora_aviso || '',
         horaChegada: w.hora_chegada || '',
         horaLiberacao: w.hora_liberacao || '',
+        dataLiberacao: w.data_liberacao || '',
         permanencia: w.permanencia || '',
         desfecho: w.desfecho || '',
         tipoAtendimento: w.tipo_atendimento || '',
@@ -1338,9 +1349,15 @@
       }
     }
 
+    let carregandoServidor = false; // 1ª carga com a tela vazia: mostra "Carregando..." em vez de "Nenhum registro"
+    let cargaInicialFeita = false;
+    let ultimoAvisoCarga = 0;
+    let notifLote = null; // número = pushNotification só conta (1 bip e 1 gravação no fim do lote); null = normal
+
     async function sbReloadAll() {
       if (!sb) return;
       await sbFlushPending();
+      if (!cargaInicialFeita && records.length === 0) { carregandoServidor = true; renderLeaderView(); renderAmbulatorioView(); }
       try {
         // Carrega tudo em páginas de 1000 (fluxo mensal é grande); teto de 10.000 para não pesar o navegador
         let data = [];
@@ -1360,21 +1377,36 @@
         for (const row of Object.values(sbPending)) {
           if (!novos.some(r => r.id === row.id)) novos.unshift(rowToRecord(row)); // pendente de envio continua visível
         }
+        let novasNotificacoes = 0;
         if (locais.size > 0) {
           // mudanças que chegaram sem evento realtime (ex.: celular acordou) ainda geram notificação
-          for (const novo of novos) {
-            const loc = locais.get(novo.id);
-            if (loc && loc.status !== novo.status) notifyTransition(novo, false);
-            else if (!loc && novo.status === 'Aguardando chegada') notifyTransition(novo, true);
-          }
+          notifLote = 0;
+          try {
+            for (const novo of novos) {
+              const loc = locais.get(novo.id);
+              if (loc && loc.status !== novo.status) notifyTransition(novo, false);
+              else if (!loc && novo.status === 'Aguardando chegada') notifyTransition(novo, true);
+            }
+          } finally { novasNotificacoes = notifLote; notifLote = null; }
         }
         records = novos;
+        carregandoServidor = false;
+        cargaInicialFeita = true;
         saveState();
         renderAll();
+        if (novasNotificacoes > 0) playNotificationSound(); // um bip só, mesmo com 30 mudanças acumuladas
         setRtBadge(true);
       } catch (e) {
         console.error('Falha ao carregar do servidor:', e);
         setRtBadge(false);
+        const estavaCarregando = carregandoServidor;
+        carregandoServidor = false;
+        cargaInicialFeita = true;
+        if (estavaCarregando) renderAll();
+        if (Date.now() - ultimoAvisoCarga > 60000) {
+          ultimoAvisoCarga = Date.now();
+          showToast('Não consegui carregar do servidor — mostrando os dados salvos neste aparelho.', 'danger');
+        }
       }
     }
 
@@ -1761,6 +1793,7 @@
 
     function toggleAutoSaveCycle() {
       autoSavePaused = !autoSavePaused;
+      try { localStorage.setItem('ambulaflow_autosave_paused_v1', autoSavePaused ? '1' : '0'); } catch (e) { /* preferência só deste aparelho */ }
       addAuditLog(
         autoSavePaused ? 'AUTO-SAVE 10m PAUSADO' : 'AUTO-SAVE 10m RETOMADO',
         isAdmAuthenticated ? admCreds.user : 'Operador',
@@ -2012,12 +2045,33 @@
       const textareaFato = document.getElementById('edit-textarea-descricao-fato');
       const descricaoFato = tipoAtendimento === 'Ocorrência' ? textareaFato.value.trim() : '';
 
-      if (!colaborador || !setor) return;
+      if (!colaborador || !setor) {
+        showToast('Preencha o nome do colaborador e o setor.', 'danger');
+        return;
+      }
 
       if (tipoAtendimento === 'Ocorrência' && !descricaoFato) {
         showToast('Por favor, preencha o campo "Descreva o fato" para atendimentos do tipo Ocorrência.', 'danger');
         textareaFato.focus();
         return;
+      }
+
+      // Coerência entre status, horários e desfecho — a edição do ADM não pode gravar um registro impossível
+      if (status === 'Finalizado' && (!horaLiberacao || !desfecho)) {
+        showToast('Para o status "Finalizado", informe a hora de liberação e o desfecho.', 'danger');
+        return;
+      }
+      if (status === 'Em atendimento' && !horaChegada) {
+        showToast('Para o status "Em atendimento", informe a hora de chegada.', 'danger');
+        return;
+      }
+      if (status === 'Aguardando chegada' && (horaChegada || horaLiberacao)) {
+        showToast('"Aguardando chegada" não pode ter hora de chegada nem de liberação — apague os horários ou mude o status.', 'danger');
+        return;
+      }
+      if (horaChegada && horaLiberacao) {
+        const mins = parseInt(calculateDuration(horaChegada, horaLiberacao), 10);
+        if (mins > 720 && !window.confirm('Permanência calculada de ' + Math.floor(mins / 60) + 'h' + String(mins % 60).padStart(2, '0') + ' — os horários estão certos?')) return;
       }
 
       // Aplica só o que o ADM de fato alterou: não apaga campos que outro aparelho preencheu com o modal aberto
@@ -2033,6 +2087,8 @@
       aplica('descricaoFato', descricaoFato);
       aplica('atendimentoResumo', document.getElementById('edit-textarea-atendimento-resumo').value.trim());
       rec.permanencia = (rec.horaChegada && rec.horaLiberacao) ? calculateDuration(rec.horaChegada, rec.horaLiberacao) : '';
+      if (rec.status !== 'Finalizado') rec.dataLiberacao = '';
+      else if (!rec.dataLiberacao) rec.dataLiberacao = getTodayISO();
 
       addAuditLog(
         'EDIÇÃO REGISTRO (ADM)',
@@ -2440,6 +2496,7 @@
       const toast = document.createElement('div');
       toast.className = `animate-slide-in pointer-events-auto text-white text-sm font-semibold px-4 py-3 rounded-xl shadow-lg border ${colors[type] || colors.info}`;
       toast.textContent = message;
+      while (container.children.length >= 3) container.firstChild.remove(); // no máx. 3 avisos empilhados
       container.appendChild(toast);
       setTimeout(() => {
         toast.style.transition = 'opacity 0.3s';
@@ -2467,6 +2524,7 @@
 
     function toggleSound() {
       soundEnabled = !soundEnabled;
+      try { localStorage.setItem('ambulaflow_sound_v1', soundEnabled ? '1' : '0'); } catch (e) { /* preferência só deste aparelho */ }
       const iconOn = document.getElementById('icon-sound-on');
       const iconOff = document.getElementById('icon-sound-off');
       const label = document.getElementById('sound-label');
@@ -2486,6 +2544,7 @@
         read: false
       });
       if (notifications.length > 100) notifications.length = 100;
+      if (notifLote !== null) { notifLote++; return; } // em lote: quem abriu o lote grava, toca e renderiza uma vez só
       saveState();
       playNotificationSound();
       renderNotifications();
@@ -2668,7 +2727,12 @@
       const id = document.getElementById('arrival-record-id').value;
       const horaChegada = document.getElementById('input-hora-chegada').value;
       const rec = records.find(r => r.id === id);
-      if (!rec || !horaChegada) return;
+      if (!rec) {
+        closeModal('modal-chegada');
+        showToast('Este registro não existe mais (foi removido em outro aparelho).', 'danger');
+        return;
+      }
+      if (!horaChegada) return;
 
       rec.horaChegada = horaChegada;
       rec.status = 'Em atendimento';
@@ -2724,7 +2788,11 @@
       }
 
       const rec = records.find(r => r.id === id);
-      if (!rec) return;
+      if (!rec) {
+        closeModal('modal-liberacao');
+        showToast('Este registro não existe mais (foi removido em outro aparelho).', 'danger');
+        return;
+      }
 
       if (rec.horaChegada) {
         const mins = parseInt(calculateDuration(rec.horaChegada, horaLiberacao), 10);
@@ -2738,6 +2806,7 @@
       rec.descricaoFato = descricaoFato;
       rec.atendimentoResumo = document.getElementById('textarea-atendimento-resumo').value.trim();
       rec.status = 'Finalizado';
+      rec.dataLiberacao = getTodayISO();
 
       addAuditLog(
         'LIBERAÇÃO AMBULATÓRIO',
@@ -2994,6 +3063,11 @@
       const countEl = document.getElementById('leader-list-count');
       countEl.textContent = `${records.length} ${records.length === 1 ? 'registro' : 'registros'}`;
 
+      if (records.length === 0 && carregandoServidor) {
+        feed.innerHTML = `<div class="p-10 text-center" role="status"><p class="text-sm font-semibold text-slate-600 animate-pulse">Carregando encaminhamentos do servidor…</p></div>`;
+        return;
+      }
+
       if (records.length === 0) {
         feed.innerHTML = `
           <div class="p-10 text-center">
@@ -3053,8 +3127,9 @@
       const today = getTodayISO();
       const aguardando = records.filter(r => r.status === 'Aguardando chegada');
       const emAtendimento = records.filter(r => r.status === 'Em atendimento');
-      const finalizadosHoje = records.filter(r => r.status === 'Finalizado' && r.data === today);
-      const ocorrencias = records.filter(r => r.tipoAtendimento === 'Ocorrência');
+      // Conta pelo dia da LIBERAÇÃO (turno da noite: aviso 23h50, alta 00h30 entra no dia da alta); registros antigos caem no dia do aviso
+      const finalizadosHoje = records.filter(r => r.status === 'Finalizado' && (r.dataLiberacao || r.data) === today);
+      const ocorrencias = records.filter(r => r.tipoAtendimento === 'Ocorrência' && (r.data || '').slice(0, 7) === today.slice(0, 7));
 
       document.getElementById('kpi-aguardando').textContent = aguardando.length;
       document.getElementById('kpi-atendimento').textContent = emAtendimento.length;
@@ -3067,7 +3142,9 @@
       const activeContainer = document.getElementById('ambulatorio-active-list');
       const activeList = [...aguardando, ...emAtendimento];
 
-      if (activeList.length === 0) {
+      if (activeList.length === 0 && carregandoServidor) {
+        activeContainer.innerHTML = `<div class="col-span-full py-10 text-center" role="status"><p class="text-sm font-semibold text-slate-600 animate-pulse">Carregando a fila do servidor…</p></div>`;
+      } else if (activeList.length === 0) {
         activeContainer.innerHTML = `
           <div class="col-span-full py-10 text-center">
             <div class="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto mb-3">
@@ -3156,8 +3233,11 @@
       const sectorSelect = document.getElementById('filter-sector');
       const currentSectorVal = sectorSelect.value;
       const uniqueSectors = [...new Set(records.map(r => r.setor).filter(Boolean))].sort();
-      sectorSelect.innerHTML = `<option value="">Todos os setores</option>` +
-        uniqueSectors.map(s => `<option value="${escapeHTML(s)}" ${s === currentSectorVal ? 'selected' : ''}>${escapeHTML(s)}</option>`).join('');
+      // Não reconstrói a lista com o seletor aberto: um evento em tempo real fecharia o dropdown na mão do usuário
+      if (document.activeElement !== sectorSelect) {
+        sectorSelect.innerHTML = `<option value="">Todos os setores</option>` +
+          uniqueSectors.map(s => `<option value="${escapeHTML(s)}" ${s === currentSectorVal ? 'selected' : ''}>${escapeHTML(s)}</option>`).join('');
+      }
 
       const searchVal = (document.getElementById('filter-search').value || '').toLowerCase().trim();
       const statusVal = document.getElementById('filter-status').value;
@@ -3281,6 +3361,13 @@
       `).join('');
     }
 
+    // Busca digitada: espera 300 ms de pausa e redesenha só a lista afetada (antes: tudo, a cada tecla)
+    let timerBusca = null;
+    function agendaBusca(alvo) {
+      clearTimeout(timerBusca);
+      timerBusca = setTimeout(() => { if (alvo === 'adm') renderAdmPanel(); else renderHistoryView(); }, 300);
+    }
+
     function renderAll() {
       renderAdmChrome();
       renderSyncStatusBar();
@@ -3308,7 +3395,10 @@
       updateClock();
       setInterval(updateClock, 1000);
       setInterval(tickAutoSaveTimer, 1000);
+      // Preferências deste aparelho sobrevivem ao F5 (antes o som voltava ligado e o ciclo voltava a rodar)
+      autoSavePaused = localStorage.getItem('ambulaflow_autosave_paused_v1') === '1';
       renderAll();
+      if (localStorage.getItem('ambulaflow_sound_v1') === '0') toggleSound();
       initRealtime();
     });
   </script>
