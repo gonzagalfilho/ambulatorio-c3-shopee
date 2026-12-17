@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <script>
-    tailwind.config = {
+    if (window.tailwind) tailwind.config = {
       theme: {
         extend: {
           fontFamily: {
@@ -48,6 +48,8 @@
     }
   </script>
   <style>
+    /* Sem isto, a queda do CDN do Tailwind deixaria todos os modais visíveis ao mesmo tempo */
+    .hidden { display: none !important; }
     @keyframes slideInRight {
       from { transform: translateX(100%); opacity: 0; }
       to { transform: translateX(0); opacity: 1; }
@@ -1150,6 +1152,7 @@
     let isAdmAuthenticated = false;
     let pendingTabAfterLogin = null;
     let editOpenSnapshot = null;
+    let ultimoEnvioLiderMs = 0;
     let admCreds = { user: DEFAULT_ADM_USER, passHash: DEFAULT_ADM_PASS_HASH };
     let syncConfig = {
       provider: 'local', // 'local' | 'apps_script' | 'webhook'
@@ -1209,6 +1212,30 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') document.querySelectorAll('[id^="modal-"]:not(.hidden)').forEach(m => closeModal(m.id));
     });
+    // Reenvio periódico: cobre falha do servidor com a aba sempre visível (o evento 'online' não dispara)
+    setInterval(() => { if (sb && Object.keys(sbPending).length > 0) sbFlushPending(); }, 60000);
+    // Botões das listas usam data-action/data-id (nunca onclick com dado interpolado — injeção de JS)
+    document.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action][data-id]');
+      if (!el) return;
+      const acoes = {
+        'arrival': openArrivalModal,
+        'release': openReleaseModal,
+        'edit': openEditRecordModal,
+        'snap-csv': downloadSnapshotCSV,
+        'snap-restore': restoreSnapshotById
+      };
+      if (acoes[el.dataset.action]) acoes[el.dataset.action](el.dataset.id);
+    });
+    // Modo ADM expira após 15 min sem atividade (PC do ambulatório fica ligado 24h)
+    let atividadeRecente = Date.now();
+    ['click', 'keydown'].forEach(ev => document.addEventListener(ev, () => { atividadeRecente = Date.now(); }));
+    setInterval(() => {
+      if (isAdmAuthenticated && Date.now() - atividadeRecente > 15 * 60 * 1000) {
+        lockAdmMode();
+        showToast('Sessão da equipe de saúde encerrada por inatividade (15 min).', 'info');
+      }
+    }, 60000);
 
     function generateRecordId() {
       // Único entre aparelhos e ao longo do tempo (PK no banco)
@@ -1281,7 +1308,7 @@
     }
 
     async function sbSendRow(row) {
-      if (!sb) return;
+      if (!sb) { sbPending[row.id] = row; savePending(); return; } // sem cliente (CDN fora do ar): guarda p/ reenvio
       try {
         const { error } = await sb.from(SB_TABLE).upsert(row);
         if (error) throw error;
@@ -1398,6 +1425,7 @@
         return;
       }
       sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      sbFlushPending();
       sbReloadAll();
       sb.channel('ambulaflow')
         .on('postgres_changes', { event: '*', schema: 'public', table: SB_TABLE }, applyRemoteChange)
@@ -1513,15 +1541,28 @@
       }
     }
 
+    let ultimoAvisoGravacao = 0;
+    function avisaFalhaDeGravacao(e) {
+      console.error('Falha ao gravar no armazenamento local:', e);
+      if (Date.now() - ultimoAvisoGravacao > 60000) {
+        ultimoAvisoGravacao = Date.now();
+        showToast('Atenção: não consegui salvar neste aparelho (armazenamento cheio). Os dados na nuvem continuam seguros.', 'danger');
+      }
+    }
+
+    function saveSnapshots() {
+      try { localStorage.setItem(STORAGE_KEY_SNAPSHOTS, JSON.stringify(snapshots)); } catch (e) { avisaFalhaDeGravacao(e); }
+    }
+
     function saveState(syncIDB = true) {
       try {
+        // Snapshots NÃO entram aqui: são grandes e só mudam em createSnapshot/limpeza/restauração (saveSnapshots)
         localStorage.setItem(STORAGE_KEY_RECORDS, JSON.stringify(records));
         localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(notifications));
         localStorage.setItem(STORAGE_KEY_COUNTER, String(idCounter));
         localStorage.setItem(STORAGE_KEY_ADM_CREDS, JSON.stringify(admCreds));
         localStorage.setItem(STORAGE_KEY_SYNC_CFG, JSON.stringify(syncConfig));
         localStorage.setItem(STORAGE_KEY_OUTBOX, JSON.stringify(syncOutbox));
-        localStorage.setItem(STORAGE_KEY_SNAPSHOTS, JSON.stringify(snapshots));
         localStorage.setItem(STORAGE_KEY_AUDIT, JSON.stringify(auditLogs));
 
         if (syncIDB) {
@@ -1536,7 +1577,7 @@
           });
         }
       } catch (e) {
-        console.error('Erro ao salvar dados no localStorage:', e);
+        avisaFalhaDeGravacao(e);
       }
     }
 
@@ -1567,9 +1608,11 @@
         idCounter
       };
       snapshots.unshift(snap);
-      if (snapshots.length > 48) {
-        snapshots = snapshots.slice(0, 48);
+      // 5 gerações bastam p/ recuperação; 48 cópias completas estouravam a cota do localStorage em volume mensal
+      if (snapshots.length > 5) {
+        snapshots = snapshots.slice(0, 5);
       }
+      saveSnapshots();
       return snap;
     }
 
@@ -2147,15 +2190,32 @@
             showToast('Arquivo JSON inválido para restauração.', 'danger');
             return;
           }
-          records = parsed.records;
+          if (!window.confirm(`Restaurar "${file.name}" (${parsed.records.length} registro(s)) SUBSTITUI os dados atuais em todos os aparelhos. Continuar?`)) return;
+          const agora = Date.now();
+          // Normaliza campos (arquivo pode vir incompleto) e carimba a versão p/ a restauração valer no servidor
+          records = parsed.records.map(r => ({
+            ...r,
+            id: String(r.id || ''),
+            colaborador: String(r.colaborador || ''),
+            setor: String(r.setor || ''),
+            data: r.data || '',
+            status: r.status || 'Aguardando chegada',
+            updatedAtMs: agora
+          }));
           notifications = Array.isArray(parsed.notifications) ? parsed.notifications : notifications;
           idCounter = parsed.idCounter ? parseInt(parsed.idCounter, 10) : (records.length + 1);
-          if (Array.isArray(parsed.snapshots)) snapshots = parsed.snapshots;
+          if (Array.isArray(parsed.snapshots)) { snapshots = parsed.snapshots; saveSnapshots(); }
           if (Array.isArray(parsed.auditLogs)) auditLogs = parsed.auditLogs;
 
           addAuditLog('BACKUP JSON RESTAURADO', admCreds.user, `Restaurou ${records.length} registro(s) do arquivo ${file.name}.`);
           saveState();
           renderAll();
+          // Sem isto a restauração seria desfeita no próximo recarregamento vindo do servidor
+          if (sb && records.length > 0) {
+            sb.from(SB_TABLE).upsert(records.map(recordToRow)).then(({ error }) => {
+              if (error) showToast('Restaurado neste aparelho, mas não chegou ao servidor — verifique a internet.', 'danger');
+            });
+          }
           showToast('Backup JSON restaurado com sucesso!', 'success');
         } catch (err) {
           showToast(`Erro ao ler arquivo JSON: ${err.message}`, 'danger');
@@ -2173,6 +2233,7 @@
       }
       const snap = snapshots.find(s => s.id === snapId);
       if (!snap) return;
+      if (!window.confirm(`Restaurar o snapshot de ${snap.createdAt} (${snap.recordCount} registro(s)) SUBSTITUI os dados atuais em todos os aparelhos. Continuar?`)) return;
 
       records = JSON.parse(JSON.stringify(snap.records || []));
       notifications = JSON.parse(JSON.stringify(snap.notifications || []));
@@ -2207,15 +2268,15 @@
       const rows = (snap.records || []).map(r => [
         r.id || '',
         formatDateBR(r.data),
-        `"${(r.colaborador || '').replace(/"/g, '""')}"`,
-        `"${(r.setor || '').replace(/"/g, '""')}"`,
+        csvCell(r.colaborador),
+        csvCell(r.setor),
         r.horaAviso || '',
         r.horaChegada || '',
         r.horaLiberacao || '',
         r.permanencia || '',
-        `"${(r.desfecho || '').replace(/"/g, '""')}"`,
-        `"${(r.tipoAtendimento || '').replace(/"/g, '""')}"`,
-        `"${(r.descricaoFato || '').replace(/"/g, '""')}"`,
+        csvCell(r.desfecho),
+        csvCell(r.tipoAtendimento),
+        csvCell(r.descricaoFato),
         r.status || ''
       ]);
       const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map(e => e.join(';'))].join('\n');
@@ -2277,11 +2338,11 @@
                 <p class="text-xs text-slate-500 mt-1">${s.recordCount} registro(s) no snapshot</p>
               </div>
               <div class="flex items-center gap-2">
-                <button type="button" onclick="downloadSnapshotCSV('${escapeHTML(s.id)}')"
+                <button type="button" data-action="snap-csv" data-id="${escapeHTML(s.id)}"
                   class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer">
                   CSV
                 </button>
-                <button type="button" onclick="restoreSnapshotById('${escapeHTML(s.id)}')"
+                <button type="button" data-action="snap-restore" data-id="${escapeHTML(s.id)}"
                   class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold cursor-pointer">
                   Restaurar
                 </button>
@@ -2343,6 +2404,12 @@
       let diff = (h2 * 60 + m2) - (h1 * 60 + m1);
       if (diff < 0) diff += 24 * 60; // atendimento atravessou a meia-noite
       return `${diff} min`;
+    }
+
+    function csvCell(v) {
+      let s = String(v ?? '');
+      if (/^[=+\-@]/.test(s)) s = "'" + s; // célula começando com =+-@ executaria como fórmula no Excel
+      return '"' + s.replace(/"/g, '""') + '"';
     }
 
     function escapeHTML(value) {
@@ -2538,6 +2605,10 @@
         return;
       }
 
+      // Anti-duplo-clique: dois submits em <1,5s criariam encaminhamentos duplicados
+      if (Date.now() - ultimoEnvioLiderMs < 1500) return;
+      ultimoEnvioLiderMs = Date.now();
+
       const formattedId = generateRecordId();
 
       const newRecord = {
@@ -2702,6 +2773,7 @@
       records = [];
       notifications = [];
       snapshots = [];
+      saveSnapshots();
       idCounter = 1;
       addAuditLog('LIMPEZA DE DADOS', isAdmAuthenticated ? admCreds.user : 'Operador', 'Registros, notificações e snapshots removidos (aqui e no servidor).');
       saveState();
@@ -2831,16 +2903,16 @@
       const rows = records.map(r => [
         r.id,
         formatDateBR(r.data),
-        `"${(r.colaborador || '').replace(/"/g, '""')}"`,
-        `"${(r.setor || '').replace(/"/g, '""')}"`,
+        csvCell(r.colaborador),
+        csvCell(r.setor),
         r.horaAviso || '',
         r.horaChegada || '',
         r.horaLiberacao || '',
         r.permanencia || '',
-        `"${(r.desfecho || '').replace(/"/g, '""')}"`,
-        `"${(r.tipoAtendimento || '').replace(/"/g, '""')}"`,
-        `"${(r.descricaoFato || '').replace(/"/g, '""')}"`,
-        ...(isAdmAuthenticated ? [`"${(r.atendimentoResumo || '').replace(/"/g, '""')}"`] : []),
+        csvCell(r.desfecho),
+        csvCell(r.tipoAtendimento),
+        csvCell(r.descricaoFato),
+        ...(isAdmAuthenticated ? [csvCell(r.atendimentoResumo)] : []),
         r.status || ''
       ]);
 
@@ -2943,7 +3015,7 @@
                   <h4 class="font-bold text-slate-900 text-sm sm:text-base">${escapeHTML(r.colaborador)}</h4>
                 </div>
                 <p class="text-xs text-slate-500 mt-1">
-                  Setor: <strong class="text-slate-700">${escapeHTML(r.setor)}</strong> &bull; Data: ${formatDateBR(r.data)}
+                  Setor: <strong class="text-slate-700">${escapeHTML(r.setor)}</strong> &bull; Data: ${escapeHTML(formatDateBR(r.data))}
                 </p>
               </div>
               <div class="flex items-center gap-2">
@@ -2961,11 +3033,11 @@
               </div>
               <div>
                 <span class="text-slate-400 block">Chegada Amb.</span>
-                <span class="font-bold text-slate-800">${r.horaChegada || '--:--'}</span>
+                <span class="font-bold text-slate-800">${escapeHTML(r.horaChegada || '--:--')}</span>
               </div>
               <div>
                 <span class="text-slate-400 block">Liberação</span>
-                <span class="font-bold text-slate-800">${r.horaLiberacao || '--:--'}</span>
+                <span class="font-bold text-slate-800">${escapeHTML(r.horaLiberacao || '--:--')}</span>
               </div>
               <div class="col-span-3 sm:col-span-1">
                 <span class="text-slate-400 block">Desfecho</span>
@@ -3028,7 +3100,7 @@
 
               <div>
                 ${isWaiting ? `
-                  <button type="button" onclick="openArrivalModal('${escapeHTML(r.id)}')"
+                  <button type="button" data-action="arrival" data-id="${escapeHTML(r.id)}"
                     class="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs sm:text-sm shadow-sm transition flex items-center justify-center gap-2 cursor-pointer">
                     <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/>
@@ -3036,7 +3108,7 @@
                     Registrar Chegada
                   </button>
                 ` : `
-                  <button type="button" onclick="openReleaseModal('${escapeHTML(r.id)}')"
+                  <button type="button" data-action="release" data-id="${escapeHTML(r.id)}"
                     class="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-sm transition flex items-center justify-center gap-2 cursor-pointer">
                     <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>
@@ -3066,7 +3138,7 @@
                 <span class="text-slate-500 ml-1">(${escapeHTML(r.setor)})</span>
               </div>
               <div class="flex flex-wrap items-center gap-2 sm:gap-3">
-                <span class="text-xs text-slate-600">Chegada: <strong>${r.horaChegada || '--:--'}</strong> &rarr; Liberação: <strong>${r.horaLiberacao}</strong> (${r.permanencia || '--'})</span>
+                <span class="text-xs text-slate-600">Chegada: <strong>${escapeHTML(r.horaChegada || '--:--')}</strong> &rarr; Liberação: <strong>${escapeHTML(r.horaLiberacao || '--:--')}</strong> (${escapeHTML(r.permanencia || '--')})</span>
                 <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-800">${escapeHTML(r.desfecho)}</span>
                 ${isOcorrencia
                   ? `<span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-100 text-rose-800 border border-rose-200">Tipo: Ocorrência</span>`
@@ -3093,7 +3165,7 @@
 
       const filtered = records.filter(r => {
         const matchSearch = !searchVal ||
-          r.colaborador.toLowerCase().includes(searchVal) ||
+          (r.colaborador || '').toLowerCase().includes(searchVal) ||
           r.setor.toLowerCase().includes(searchVal) ||
           r.id.toLowerCase().includes(searchVal) ||
           (r.descricaoFato || '').toLowerCase().includes(searchVal);
@@ -3120,13 +3192,13 @@
         return `
           <tr class="${isOcorrencia ? 'bg-rose-50/40 hover:bg-rose-50/80' : 'hover:bg-slate-50'} transition">
             <td class="py-3 px-4 font-bold text-xs text-navy-900 whitespace-nowrap">${escapeHTML(r.id)}</td>
-            <td class="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">${formatDateBR(r.data)}</td>
+            <td class="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">${escapeHTML(formatDateBR(r.data))}</td>
             <td class="py-3 px-4 font-semibold text-slate-900 whitespace-nowrap">${escapeHTML(r.colaborador)}</td>
             <td class="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">${escapeHTML(r.setor)}</td>
             <td class="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">${escapeHTML(r.horaAviso)}</td>
-            <td class="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">${r.horaChegada || '--:--'}</td>
-            <td class="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">${r.horaLiberacao || '--:--'}</td>
-            <td class="py-3 px-4 text-xs font-bold text-slate-800 whitespace-nowrap">${r.permanencia || '--'}</td>
+            <td class="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">${escapeHTML(r.horaChegada || '--:--')}</td>
+            <td class="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">${escapeHTML(r.horaLiberacao || '--:--')}</td>
+            <td class="py-3 px-4 text-xs font-bold text-slate-800 whitespace-nowrap">${escapeHTML(r.permanencia || '--')}</td>
             <td class="py-3 px-4 text-xs font-medium text-slate-800">${r.desfecho ? escapeHTML(r.desfecho) : '<span class="text-slate-400">Pendente</span>'}</td>
             <td class="py-3 px-4 whitespace-nowrap">
               ${r.tipoAtendimento === 'Ocorrência'
@@ -3145,7 +3217,7 @@
             <td class="py-3 px-4 whitespace-nowrap">${getStatusBadgeHTML(r.status)}</td>
             ${isAdmAuthenticated ? `
               <td class="py-3 px-4 whitespace-nowrap">
-                <button type="button" onclick="openEditRecordModal('${escapeHTML(r.id)}')"
+                <button type="button" data-action="edit" data-id="${escapeHTML(r.id)}"
                   class="px-3 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-bold border border-amber-300 transition cursor-pointer">
                   Editar
                 </button>
@@ -3169,7 +3241,7 @@
       const list = records.filter(r =>
         !query ||
         r.id.toLowerCase().includes(query) ||
-        r.colaborador.toLowerCase().includes(query) ||
+        (r.colaborador || '').toLowerCase().includes(query) ||
         r.setor.toLowerCase().includes(query)
       );
 
@@ -3192,16 +3264,16 @@
               ${getStatusBadgeHTML(r.status)}
             </div>
             <p class="text-xs text-slate-600">
-              Chegada: <strong>${r.horaChegada || '--:--'}</strong> &bull;
-              Liberação: <strong>${r.horaLiberacao || '--:--'}</strong> &bull;
-              Permanência: <strong>${r.permanencia || '--'}</strong> &bull;
+              Chegada: <strong>${escapeHTML(r.horaChegada || '--:--')}</strong> &bull;
+              Liberação: <strong>${escapeHTML(r.horaLiberacao || '--:--')}</strong> &bull;
+              Permanência: <strong>${escapeHTML(r.permanencia || '--')}</strong> &bull;
               Desfecho: <strong>${r.desfecho ? escapeHTML(r.desfecho) : '--'}</strong> &bull;
               Tipo: <strong>${r.tipoAtendimento ? escapeHTML(r.tipoAtendimento) : '--'}</strong>
             </p>
             ${r.descricaoFato ? `<p class="text-xs text-rose-800 bg-rose-50 px-3 py-1.5 rounded-lg border border-rose-200 inline-block mt-1">Fato: ${escapeHTML(r.descricaoFato)}</p>` : ''}
             ${r.atendimentoResumo ? `<p class="text-xs text-teal-900 bg-teal-50 px-3 py-1.5 rounded-lg border border-teal-200 inline-block mt-1">🔒 Atendimento: ${escapeHTML(r.atendimentoResumo)}</p>` : ''}
           </div>
-          <button type="button" onclick="openEditRecordModal('${escapeHTML(r.id)}')"
+          <button type="button" data-action="edit" data-id="${escapeHTML(r.id)}"
             class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold shadow-xs transition shrink-0 cursor-pointer">
             Editar Registro
           </button>
